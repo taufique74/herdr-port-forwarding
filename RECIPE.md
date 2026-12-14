@@ -8,7 +8,7 @@ See the TCP services listening on your Mac and forward a service from a connecte
 
 The panel shows a machine picker, inputs for the remote and Mac ports, an optional service label and cards for active forwards. Each card shows the endpoint and offers **Open**, **Copy URL**, **Stop** and a label control.
 
-**Listening on this Mac** shows the listening address, process name and PID for local TCP services, including agent previews. It refreshes every five seconds. Use **Open HTTP** or **Copy URL** for a web server. Managed SSH forwards appear only under **Active forwards**.
+**Listening on this Mac** shows the listening address, process name and PID for local TCP services, including agent previews. It refreshes every five seconds. Use **Open HTTP** or **Copy URL** for a web server. Managed SSH forwards appear only under **Active forwards**. Click either section header to collapse or expand its list. Herdr remembers each setting. Search local listeners by port, address, process name or PID.
 
 ## How it behaves
 

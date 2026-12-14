@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { theme, spaces, checking, exec, home } from "herdr";
+import { theme, spaces, checking, exec, home, shared, setShared } from "herdr";
 
 function parseListeners(output) {
   const listeners = new Map();
@@ -52,6 +52,8 @@ export default class Ports extends View {
     this.editDescription.on("submit", (_e, cx) => this.saveDescription(cx));
     for (const input of [this.remote, this.local, this.description])
       input.on("submit", (_e, cx) => this.create(cx));
+    this.listenerSearch = InputState.new({ placeholder: "Search local listeners" });
+    this.listenerSearch.on("change", (_e, cx) => cx.notify());
     this.listeners = [];
     if (!checking()) cx.timer.every(5000, (cx) => this.refresh(cx));
   }
@@ -182,6 +184,38 @@ export default class Ports extends View {
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => fn(cx))
         .child(div().truncate().child(text));
+    const section = (id, title, count, body) => {
+      const key = "ports.collapsed." + id;
+      const collapsed = shared(key) === true;
+      return v_flex()
+        .flex_none()
+        .border(1)
+        .border_color(t.border)
+        .rounded(8)
+        .bg(t.surface)
+        .child(
+          h_flex()
+            .id("toggle-" + id)
+            .items_center()
+            .px(10)
+            .py(8)
+            .gap(8)
+            .bg(t.selected)
+            .rounded(7)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => {
+              setShared(key, !collapsed);
+              cx.notify();
+            })
+            .child(div().w(12).child(collapsed ? "▸" : "▾"))
+            .child(div().flex_1().font_weight(650).child(title))
+            .child(div().px(6).rounded(4).bg(t.chrome).child(String(count))),
+        )
+        .when(!collapsed, (el) =>
+          el.child(body(v_flex().p(6).gap(6))),
+        );
+    };
     const input = (state) =>
       h_flex()
         .flex_1()
@@ -209,6 +243,17 @@ export default class Ports extends View {
         forwardedPorts.has(row.port)
       ),
     );
+    const query = this.listenerSearch.value().trim().toLowerCase();
+    const terms = query ? query.split(/\s+/) : [];
+    const filtered = query
+      ? listeners.filter((row) => {
+          const details = (
+            "http://" + row.host + ":" + row.port + "/ " + row.command + " PID " + row.pid
+          ).toLowerCase();
+          return terms.every((term) => details.includes(term));
+        })
+      : listeners;
+    const listenerCount = query ? filtered.length + "/" + listeners.length : listeners.length;
     return v_flex()
       .size_full()
       .bg(t.chrome)
@@ -309,150 +354,170 @@ export default class Ports extends View {
           .flex_1()
           .min_h(0)
           .overflow_y_scrollbar()
-          .gap(8)
-          .child(div().font_weight(550).child("Active forwards · " + rows.length))
-          .when(!rows.length, (el) =>
-            el.child(div().text_color(t.muted).child("No active forwards")),
-          )
-          .children(
-            rows.map((row) => {
-              const url = "http://127.0.0.1:" + row.local;
-              const editing =
-                this.editing?.local === row.local &&
-                this.editing?.name === row.name &&
-                this.editing?.remote === row.remote;
-              return v_flex()
-                .p(10)
-                .gap(6)
-                .bg(t.raised)
-                .rounded(8)
-                .flex_none()
-                .when(!!row.description, (el) =>
-                  el.child(
-                    div().font_weight(600).truncate().child(row.description),
-                  ),
+          .gap(12)
+          .child(
+            section("forwards", "Active forwards", rows.length, (body) =>
+              body
+                .when(!rows.length, (el) =>
+                  el.child(div().text_color(t.muted).child("No active forwards")),
                 )
-                .child(
-                  div()
-                    .text_color(row.description ? t.muted : t.foreground)
-                    .child(
-                      "Mac :" + row.local + " → " + row.name + ":" + row.remote,
-                    ),
-                )
-                .child(
-                  div()
-                    .text_color(t.muted)
-                    .child(row.state + (row.agent ? " · Agent" : "")),
-                )
-                .when(editing, (el) =>
-                  el.child(
-                    h_flex()
-                      .gap(4)
-                      .items_center()
-                      .child(input(this.editDescription))
-                      .child(
-                        button(
-                          "save-label-" + row.local,
-                          "Save",
-                          (cx) => this.saveDescription(cx),
-                          true,
+                .children(
+                  rows.map((row) => {
+                    const url = "http://127.0.0.1:" + row.local;
+                    const editing =
+                      this.editing?.local === row.local &&
+                      this.editing?.name === row.name &&
+                      this.editing?.remote === row.remote;
+                    return v_flex()
+                      .p(10)
+                      .gap(6)
+                      .bg(t.chrome)
+                      .rounded(6)
+                      .flex_none()
+                      .when(!!row.description, (el) =>
+                        el.child(
+                          div().font_weight(600).truncate().child(row.description),
                         ),
                       )
                       .child(
-                        button("cancel-label-" + row.local, "Cancel", (cx) => {
-                          this.editing = null;
-                          cx.notify();
-                        }),
-                      ),
-                  ),
+                        div()
+                          .text_color(row.description ? t.muted : t.foreground)
+                          .child(
+                            "Mac :" + row.local + " → " + row.name + ":" + row.remote,
+                          ),
+                      )
+                      .child(
+                        div()
+                          .text_color(t.muted)
+                          .child(row.state + (row.agent ? " · Agent" : "")),
+                      )
+                      .when(editing, (el) =>
+                        el.child(
+                          h_flex()
+                            .gap(4)
+                            .items_center()
+                            .child(input(this.editDescription))
+                            .child(
+                              button(
+                                "save-label-" + row.local,
+                                "Save",
+                                (cx) => this.saveDescription(cx),
+                                true,
+                              ),
+                            )
+                            .child(
+                              button("cancel-label-" + row.local, "Cancel", (cx) => {
+                                this.editing = null;
+                                cx.notify();
+                              }),
+                            ),
+                        ),
+                      )
+                      .child(
+                        h_flex()
+                          .flex_wrap()
+                          .gap(4)
+                          .when(row.state === "Listening", (el) =>
+                            el
+                              .child(
+                                button(
+                                  "open-" + row.local,
+                                  "Open",
+                                  (cx) => cx.open_url(url),
+                                  true,
+                                ),
+                              )
+                              .child(
+                                button("copy-" + row.local, "Copy URL", (cx) =>
+                                  cx.write_to_clipboard(url),
+                                ),
+                              ),
+                          )
+                          .when(!editing, (el) =>
+                            el.child(
+                              button(
+                                "label-" + row.local,
+                                row.description ? "Rename" : "Add label",
+                                (cx) => {
+                                  this.editing = row;
+                                  this.editDescription.set_value(row.description || "");
+                                  cx.notify();
+                                },
+                              ),
+                            ),
+                          )
+                          .child(
+                            button("stop-" + row.local, "Stop", (cx) =>
+                              this.update(cx, ["stop", String(row.local)]),
+                            ),
+                          ),
+                      );
+                  }),
                 )
-                .child(
-                  h_flex()
-                    .flex_wrap()
-                    .gap(4)
-                    .when(row.state === "Listening", (el) =>
-                      el
-                        .child(
-                          button(
-                            "open-" + row.local,
-                            "Open",
-                            (cx) => cx.open_url(url),
-                            true,
-                          ),
-                        )
-                        .child(
-                          button("copy-" + row.local, "Copy URL", (cx) =>
-                            cx.write_to_clipboard(url),
-                          ),
-                        ),
-                    )
-                    .when(!editing, (el) =>
-                      el.child(
-                        button(
-                          "label-" + row.local,
-                          row.description ? "Rename" : "Add label",
-                          (cx) => {
-                            this.editing = row;
-                            this.editDescription.set_value(row.description || "");
-                            cx.notify();
-                          },
-                        ),
-                      ),
-                    )
-                    .child(
-                      button("stop-" + row.local, "Stop", (cx) =>
-                        this.update(cx, ["stop", String(row.local)]),
-                      ),
-                    ),
-                );
-            }),
-          )
-          .child(div().font_weight(550).child("Listening on this Mac · " + listeners.length))
-          .when(!listeners.length, (el) =>
-            el.child(
-              div().text_color(t.muted).child(
-                this.listenerStatus || "Checking local TCP listeners…",
-              ),
             ),
           )
-          .children(
-            listeners.map((row) => {
-              const endpoint = row.host + ":" + row.port;
-              const url = "http://" + endpoint;
-              return v_flex()
-                .p(8)
-                .gap(4)
-                .bg(t.raised)
-                .rounded(8)
-                .flex_none()
+          .child(
+            section("listeners", "Listening on this Mac", listenerCount, (body) =>
+              body
                 .child(
-                  div().font_weight(600).child(
-                    endpoint + (row.address === "*" ? " · All interfaces" : ""),
-                  ),
+                  h_flex().gap(6).items_center()
+                    .child(input(this.listenerSearch))
+                    .when(!!query, (el) =>
+                      el.child(button("clear-listener-search", "Clear", (cx) => {
+                        this.listenerSearch.set_value("");
+                        cx.notify();
+                      })),
+                    ),
                 )
-                .child(
-                  div().truncate().text_color(t.muted).child(
-                    (row.command ? row.command + " · " : "") + "PID " + row.pid,
-                  ),
-                )
-                .when(!row.host.includes("%"), (el) =>
+                .when(!filtered.length, (el) =>
                   el.child(
-                    h_flex()
-                      .flex_wrap()
+                    div().text_color(t.muted).child(
+                      listeners.length
+                        ? "No matching listeners"
+                        : this.listenerStatus || "Checking local TCP listeners…",
+                    ),
+                  ),
+                )
+                .children(
+                  filtered.map((row) => {
+                    const endpoint = row.host + ":" + row.port;
+                    const url = "http://" + endpoint;
+                    return v_flex()
+                      .p(8)
                       .gap(4)
+                      .bg(t.chrome)
+                      .rounded(6)
+                      .flex_none()
                       .child(
-                        button("local-open-" + row.id, "Open HTTP", (cx) =>
-                          cx.open_url(url),
+                        div().font_weight(600).child(
+                          endpoint + (row.address === "*" ? " · All interfaces" : ""),
                         ),
                       )
                       .child(
-                        button("local-copy-" + row.id, "Copy URL", (cx) =>
-                          cx.write_to_clipboard(url),
+                        div().truncate().text_color(t.muted).child(
+                          (row.command ? row.command + " · " : "") + "PID " + row.pid,
                         ),
-                      ),
-                  ),
-                );
-            }),
+                      )
+                      .when(!row.host.includes("%"), (el) =>
+                        el.child(
+                          h_flex()
+                            .flex_wrap()
+                            .gap(4)
+                            .child(
+                              button("local-open-" + row.id, "Open HTTP", (cx) =>
+                                cx.open_url(url),
+                              ),
+                            )
+                            .child(
+                              button("local-copy-" + row.id, "Copy URL", (cx) =>
+                                cx.write_to_clipboard(url),
+                              ),
+                            ),
+                        ),
+                      );
+                  }),
+                )
+            ),
           ),
       );
   }
