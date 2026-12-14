@@ -2,6 +2,8 @@
 
 Map an HTTP service on a connected Herdr machine to a loopback port on your Mac.
 
+![Port Forwarding in Herdr Desktop](preview.png)
+
 ## What you see
 
 The panel shows a machine picker, inputs for the remote and Mac ports, an optional service label and cards for active forwards. Each card shows the endpoint and offers **Open**, **Copy URL**, **Stop** and a label control.
