@@ -2,6 +2,41 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { theme, spaces, checking, exec, home, shared, setShared } from "herdr";
 
+const LSOF_ARGS = ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcnt"];
+const REMOTE_SCAN = String.raw`
+if command -v ss >/dev/null 2>&1; then
+  printf 'ss\n'
+  exec ss -H -ltnp
+elif command -v lsof >/dev/null 2>&1; then
+  printf 'lsof\n'
+  exec lsof ${LSOF_ARGS.join(" ")}
+else
+  exit 127
+fi
+`;
+
+function parseSs(output) {
+  const listeners = new Map();
+  for (const line of output.split("\n")) {
+    const fields = /^\s*LISTEN\s+\d+\s+\d+\s+(\S+)\s+\S+(?:\s+(.*))?$/.exec(line);
+    if (!fields) continue;
+    const endpoint = /^(\S+):(\d{1,5})$/.exec(fields[1]);
+    if (!endpoint) continue;
+    const [, address, portText] = endpoint;
+    const port = Number(portText);
+    if (port < 1 || port > 65535) continue;
+    const owners = Array.from((fields[2] ?? "").matchAll(/"([^"]*)",pid=(\d+)/g));
+    for (const [, command, pid] of owners.length ? owners : [["", "", ""]]) {
+      const id = pid + "-" + address + "-" + port;
+      const host = address.includes(":") && !address.startsWith("[")
+        ? "[" + address + "]"
+        : address;
+      listeners.set(id, { id, pid, command, address: host, port, host });
+    }
+  }
+  return [...listeners.values()].sort((a, b) => a.port - b.port);
+}
+
 function parseListeners(output) {
   const listeners = new Map();
   let pid, command, family;
@@ -52,39 +87,64 @@ export default class Ports extends View {
     this.editDescription.on("submit", (_e, cx) => this.saveDescription(cx));
     for (const input of [this.remote, this.local, this.description])
       input.on("submit", (_e, cx) => this.create(cx));
-    this.listenerSearch = InputState.new({ placeholder: "Search local listeners" });
+    this.listenerSearch = InputState.new({ placeholder: "Search listeners" });
     this.listenerSearch.on("change", (_e, cx) => cx.notify());
     this.listeners = [];
     if (!checking()) cx.timer.every(5000, (cx) => this.refresh(cx));
   }
   refresh(cx) {
     this.update(cx);
-    if (checking() || this.scanning) return;
-    this.scanning = true;
+    this.scanListeners(cx);
+  }
+  scanListeners(cx) {
+    const machine = this.name;
+    if (checking() || (this.scan && this.scan.machine === machine)) return;
+    if (this.listenerMachine !== machine) {
+      this.listeners = [];
+      this.listenerStatus = "";
+      this.listenerMachine = machine;
+    }
+    const scan = { machine };
+    this.scan = scan;
     cx.spawn(async (cx) => {
+      let rows = [];
+      let status = machine ? "No TCP listeners found" : "No other TCP listeners found";
       try {
-        const result = await exec(
-          "/usr/sbin/lsof",
-          ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcnt"],
-          { timeout: 4000 },
-        );
-        // lsof returns 1 with no output if there are no matching sockets.
-        if (
-          result.code !== 0 &&
-          !(result.code === 1 && !result.stdout.trim() && !result.stderr.trim())
-        ) {
-          throw new Error("lsof could not list listeners");
+        const result = machine
+          ? await exec("sh", ["-c", REMOTE_SCAN], { on: machine, timeout: 4000 })
+          : await exec("/usr/sbin/lsof", LSOF_ARGS, { timeout: 4000 });
+        const firstBreak = result.stdout.indexOf("\n");
+        const format = machine ? result.stdout.slice(0, firstBreak) : "lsof";
+        const body = machine ? result.stdout.slice(firstBreak + 1) : result.stdout;
+        const emptyLsof = format === "lsof" && result.code === 1 &&
+          !body.trim() && !result.stderr.trim();
+        if (machine && result.code === 127 && !result.stdout) {
+          status = "Install ss or lsof on " + machine + " to list TCP listeners";
+        } else if ((result.code === 0 || emptyLsof) && format === "lsof") {
+          rows = parseListeners(body);
+        } else if (result.code === 0 && format === "ss") {
+          rows = parseSs(body);
+        } else {
+          throw new Error("Could not list listeners");
         }
-        this.listeners = parseListeners(result.stdout);
-        this.listenerStatus = "No other TCP listeners found";
       } catch {
-        this.listeners = [];
-        this.listenerStatus = "Could not list local TCP listeners";
-      } finally {
-        this.scanning = false;
+        status = machine
+          ? "Could not list TCP listeners on " + machine
+          : "Could not list local TCP listeners";
+      }
+      if (this.scan === scan) {
+        this.scan = null;
+        this.listeners = rows;
+        this.listenerStatus = status;
         cx.notify();
       }
     });
+  }
+  selectMachine(machine, cx) {
+    this.name = machine;
+    this.error = "";
+    this.scanListeners(cx);
+    cx.notify();
   }
   create(cx) {
     const remote = this.remote.value().trim();
@@ -145,8 +205,6 @@ export default class Ports extends View {
         const data = await invoke(["list"]);
         if (this.generation === generation) {
           this.data = data;
-          if (!data.machines.some((m) => m.name === this.name))
-            this.name = data.machines[0]?.name;
           if (args || this.loadError) this.error = "";
           this.loadError = false;
         }
@@ -167,7 +225,7 @@ export default class Ports extends View {
       space = spaces().find((s) => s.active);
     if (!this.generation || this.space !== space?.id) {
       this.space = space?.id;
-      this.name = space?.machine || this.data.machines[0]?.name;
+      this.name = space?.machine || null;
       this.generation = (this.generation || 0) + 1;
       this.error = "";
       this.refresh(cx);
@@ -236,7 +294,7 @@ export default class Ports extends View {
     const forwardedPorts = new Set(
       rows.filter((row) => row.state === "Listening").map((row) => row.local),
     );
-    const listeners = this.listeners.filter(
+    const listeners = this.name ? this.listeners : this.listeners.filter(
       (row) => !(
         row.command === "ssh" &&
         row.address === "127.0.0.1" &&
@@ -276,16 +334,13 @@ export default class Ports extends View {
         h_flex()
           .flex_wrap()
           .gap(4)
+          .child(button("host-local", "This Mac", (cx) => this.selectMachine(null, cx), !this.name))
           .children(
             this.data.machines.map((m) =>
               button(
                 "host-" + m.name,
                 m.name,
-                (cx) => {
-                  this.name = m.name;
-                  this.error = "";
-                  cx.notify();
-                },
+                (cx) => this.selectMachine(m.name, cx),
                 m === selected,
               ),
             ),
@@ -310,24 +365,23 @@ export default class Ports extends View {
             ),
         ),
       )
-      .child(
-        h_flex()
-          .gap(6)
-          .items_center()
-          .child(input(this.remote))
-          .child(input(this.local))
-          .child(button("start", "Forward", (cx) => this.create(cx), true)),
+      .when(!!this.name, (el) =>
+        el.child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(input(this.remote))
+            .child(input(this.local))
+            .child(button("start", "Forward", (cx) => this.create(cx), true)),
+        ).child(h_flex().child(input(this.description))),
       )
-      .child(h_flex().child(input(this.description)))
-      .child(
-        div()
-          .text_color(t.muted)
-          .child(
+      .when(!!(this.error || this.acting || this.name), (el) =>
+        el.child(
+          div().text_color(t.muted).child(
             this.error ||
-              (this.acting
-                ? "Updating…"
-                : "Only this Mac can connect via 127.0.0.1"),
+              (this.acting ? "Updating…" : "Forwards open on this Mac via 127.0.0.1"),
           ),
+        ),
       )
       .when(!!selected?.allowed, (el) =>
         el.child(
@@ -457,7 +511,7 @@ export default class Ports extends View {
             ),
           )
           .child(
-            section("listeners", "Listening on this Mac", listenerCount, (body) =>
+            section("listeners", "Listening on " + (this.name || "this Mac"), listenerCount, (body) =>
               body
                 .child(
                   h_flex().gap(6).items_center()
@@ -474,13 +528,13 @@ export default class Ports extends View {
                     div().text_color(t.muted).child(
                       listeners.length
                         ? "No matching listeners"
-                        : this.listenerStatus || "Checking local TCP listeners…",
+                        : this.listenerStatus || "Checking TCP listeners…",
                     ),
                   ),
                 )
                 .children(
                   filtered.map((row) => {
-                    const endpoint = row.host + ":" + row.port;
+                    const endpoint = (this.name ? row.address : row.host) + ":" + row.port;
                     const url = "http://" + endpoint;
                     return v_flex()
                       .p(8)
@@ -495,10 +549,22 @@ export default class Ports extends View {
                       )
                       .child(
                         div().truncate().text_color(t.muted).child(
-                          (row.command ? row.command + " · " : "") + "PID " + row.pid,
+                          row.pid
+                            ? (row.command ? row.command + " · " : "") + "PID " + row.pid
+                            : "Process unavailable",
                         ),
                       )
-                      .when(!row.host.includes("%"), (el) =>
+                      .when(!!this.name, (el) =>
+                        el.child(
+                          h_flex().child(
+                            button("use-port-" + row.id, "Use port", (cx) => {
+                              this.remote.set_value(String(row.port));
+                              cx.notify();
+                            }),
+                          ),
+                        ),
+                      )
+                      .when(!this.name && !row.host.includes("%"), (el) =>
                         el.child(
                           h_flex()
                             .flex_wrap()

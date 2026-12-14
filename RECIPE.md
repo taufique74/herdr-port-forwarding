@@ -8,7 +8,9 @@ See the TCP services listening on your Mac and forward a service from a connecte
 
 The panel shows a machine picker, inputs for the remote and Mac ports, an optional service label and cards for active forwards. Each card shows the endpoint and offers **Open**, **Copy URL**, **Stop** and a label control.
 
-**Listening on this Mac** shows the listening address, process name and PID for local TCP services, including agent previews. It refreshes every five seconds. Use **Open HTTP** or **Copy URL** for a web server. Managed SSH forwards appear only under **Active forwards**. Click either section header to collapse or expand its list. Herdr remembers each setting. Search local listeners by port, address, process name or PID.
+The machine picker controls the listener list. **This Mac** shows local TCP listeners. Selecting a remote machine lists its TCP listeners through Herdr Core using `ss` or `lsof`. The list refreshes every five seconds and shows process names and PIDs when available. **Use port** fills the forwarding form from a remote listener. Click **Forward** to create the tunnel. **Active forwards** shows tunnels across all machines.
+
+Click either list header to collapse or expand its list. Herdr remembers each setting. Search listeners by port, address, process name or PID.
 
 ## How it behaves
 
@@ -39,4 +41,4 @@ Use macOS, Node 22.13+, OpenSSH and `hc`. Set up Herdr machines with noninteract
 
 ## Done when
 
-Run `herdr-app check ~/.config/herdr-app/mods/ports`. Start a disposable HTTP server on your Mac and check that its port appears in **Listening on this Mac**. Stop it and confirm the entry disappears. Start a disposable HTTP service on a connected machine. Forward it to an unused Mac port, visit the loopback URL, edit its label and stop the forward. Check the remote HTTP service still answers.
+Run `herdr-app check ~/.config/herdr-app/mods/ports`. Start a disposable HTTP server on your Mac and check that its port appears in **Listening on this Mac**. Stop it and confirm the entry disappears. Start a disposable HTTP service on a connected machine and select that machine to find the service in its listener list. Forward it to an unused Mac port, visit the loopback URL, edit its label and stop the forward. Check the remote HTTP service still answers.
