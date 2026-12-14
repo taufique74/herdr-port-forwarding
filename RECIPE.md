@@ -1,12 +1,14 @@
 # Port Forwarding
 
-Map an HTTP service on a connected Herdr machine to a loopback port on your Mac.
+See the TCP services listening on your Mac and forward a service from a connected Herdr machine.
 
 ![Port Forwarding in Herdr Desktop](preview.png)
 
 ## What you see
 
 The panel shows a machine picker, inputs for the remote and Mac ports, an optional service label and cards for active forwards. Each card shows the endpoint and offers **Open**, **Copy URL**, **Stop** and a label control.
+
+**Listening on this Mac** shows the listening address, process name and PID for local TCP services, including agent previews. It refreshes every five seconds. Use **Open HTTP** or **Copy URL** for a web server. Managed SSH forwards appear only under **Active forwards**.
 
 ## How it behaves
 
@@ -37,4 +39,4 @@ Use macOS, Node 22.13+, OpenSSH and `hc`. Set up Herdr machines with noninteract
 
 ## Done when
 
-Run `herdr-app check ~/.config/herdr-app/mods/ports`. Start a disposable HTTP service on a connected machine. Forward it to an unused Mac port, visit the loopback URL, edit its label and stop the forward. Check the remote HTTP service still answers.
+Run `herdr-app check ~/.config/herdr-app/mods/ports`. Start a disposable HTTP server on your Mac and check that its port appears in **Listening on this Mac**. Stop it and confirm the entry disappears. Start a disposable HTTP service on a connected machine. Forward it to an unused Mac port, visit the loopback URL, edit its label and stop the forward. Check the remote HTTP service still answers.

@@ -2,6 +2,44 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { theme, spaces, checking, exec, home } from "herdr";
 
+function parseListeners(output) {
+  const listeners = new Map();
+  let pid, command, family;
+  for (const line of output.split("\n")) {
+    const value = line.slice(1);
+    switch (line[0]) {
+      case "p":
+        pid = /^\d+$/.test(value) ? value : "";
+        command = "";
+        family = "";
+        break;
+      case "c":
+        command = value;
+        break;
+      case "f":
+        family = "";
+        break;
+      case "t":
+        family = value;
+        break;
+      case "n": {
+        const endpoint =
+          /^(\*|[\d.]+|\[[\da-f:.]+(?:%[\w.-]+)?\]):(\d{1,5})$/i.exec(value);
+        if (!pid || !endpoint || !["IPv4", "IPv6"].includes(family)) break;
+        const [, address, portText] = endpoint;
+        const port = Number(portText);
+        if (port < 1 || port > 65535) break;
+        const loopback = family === "IPv6" ? "[::1]" : "127.0.0.1";
+        const host = address === "*" ? loopback : address;
+        const id = pid + "-" + family + "-" + address + "-" + port;
+        listeners.set(id, { id, pid, command, address, port, host });
+        break;
+      }
+    }
+  }
+  return [...listeners.values()].sort((a, b) => a.port - b.port);
+}
+
 export default class Ports extends View {
   init(_props, cx) {
     this.data = { machines: [], rows: [] };
@@ -14,7 +52,37 @@ export default class Ports extends View {
     this.editDescription.on("submit", (_e, cx) => this.saveDescription(cx));
     for (const input of [this.remote, this.local, this.description])
       input.on("submit", (_e, cx) => this.create(cx));
-    if (!checking()) cx.timer.every(5000, (cx) => this.update(cx));
+    this.listeners = [];
+    if (!checking()) cx.timer.every(5000, (cx) => this.refresh(cx));
+  }
+  refresh(cx) {
+    this.update(cx);
+    if (checking() || this.scanning) return;
+    this.scanning = true;
+    cx.spawn(async (cx) => {
+      try {
+        const result = await exec(
+          "/usr/sbin/lsof",
+          ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcnt"],
+          { timeout: 4000 },
+        );
+        // lsof returns 1 with no output if there are no matching sockets.
+        if (
+          result.code !== 0 &&
+          !(result.code === 1 && !result.stdout.trim() && !result.stderr.trim())
+        ) {
+          throw new Error("lsof could not list listeners");
+        }
+        this.listeners = parseListeners(result.stdout);
+        this.listenerStatus = "No other TCP listeners found";
+      } catch {
+        this.listeners = [];
+        this.listenerStatus = "Could not list local TCP listeners";
+      } finally {
+        this.scanning = false;
+        cx.notify();
+      }
+    });
   }
   create(cx) {
     const remote = this.remote.value().trim();
@@ -100,7 +168,7 @@ export default class Ports extends View {
       this.name = space?.machine || this.data.machines[0]?.name;
       this.generation = (this.generation || 0) + 1;
       this.error = "";
-      this.update(cx);
+      this.refresh(cx);
     }
     const button = (id, text, fn, on = false) =>
       h_flex()
@@ -131,6 +199,16 @@ export default class Ports extends View {
         );
     const selected = this.data.machines.find((m) => m.name === this.name);
     const rows = this.data.rows;
+    const forwardedPorts = new Set(
+      rows.filter((row) => row.state === "Listening").map((row) => row.local),
+    );
+    const listeners = this.listeners.filter(
+      (row) => !(
+        row.command === "ssh" &&
+        row.address === "127.0.0.1" &&
+        forwardedPorts.has(row.port)
+      ),
+    );
     return v_flex()
       .size_full()
       .bg(t.chrome)
@@ -145,7 +223,7 @@ export default class Ports extends View {
           .child(
             button("refresh", "Refresh", (cx) => {
               this.error = "";
-              this.update(cx);
+              this.refresh(cx);
             }),
           ),
       )
@@ -226,17 +304,13 @@ export default class Ports extends View {
         ),
       )
       .child(
-        div()
-          .font_weight(550)
-          .child("All machines · " + rows.length),
-      )
-      .child(
         v_flex()
-          .id("tunnels")
+          .id("ports-list")
           .flex_1()
           .min_h(0)
           .overflow_y_scrollbar()
           .gap(8)
+          .child(div().font_weight(550).child("Active forwards · " + rows.length))
           .when(!rows.length, (el) =>
             el.child(div().text_color(t.muted).child("No active forwards")),
           )
@@ -330,6 +404,53 @@ export default class Ports extends View {
                         this.update(cx, ["stop", String(row.local)]),
                       ),
                     ),
+                );
+            }),
+          )
+          .child(div().font_weight(550).child("Listening on this Mac · " + listeners.length))
+          .when(!listeners.length, (el) =>
+            el.child(
+              div().text_color(t.muted).child(
+                this.listenerStatus || "Checking local TCP listeners…",
+              ),
+            ),
+          )
+          .children(
+            listeners.map((row) => {
+              const endpoint = row.host + ":" + row.port;
+              const url = "http://" + endpoint;
+              return v_flex()
+                .p(8)
+                .gap(4)
+                .bg(t.raised)
+                .rounded(8)
+                .flex_none()
+                .child(
+                  div().font_weight(600).child(
+                    endpoint + (row.address === "*" ? " · All interfaces" : ""),
+                  ),
+                )
+                .child(
+                  div().truncate().text_color(t.muted).child(
+                    (row.command ? row.command + " · " : "") + "PID " + row.pid,
+                  ),
+                )
+                .when(!row.host.includes("%"), (el) =>
+                  el.child(
+                    h_flex()
+                      .flex_wrap()
+                      .gap(4)
+                      .child(
+                        button("local-open-" + row.id, "Open HTTP", (cx) =>
+                          cx.open_url(url),
+                        ),
+                      )
+                      .child(
+                        button("local-copy-" + row.id, "Copy URL", (cx) =>
+                          cx.write_to_clipboard(url),
+                        ),
+                      ),
+                  ),
                 );
             }),
           ),
