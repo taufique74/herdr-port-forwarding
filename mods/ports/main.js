@@ -75,6 +75,20 @@ function parseListeners(output) {
   return [...listeners.values()].sort((a, b) => a.port - b.port);
 }
 
+function filterList(rows, input, searchText) {
+  const showSearch = rows.length > 3;
+  const query = showSearch ? input.value().trim().toLowerCase() : "";
+  const terms = query.split(/\s+/);
+  const matches = query
+    ? rows.filter((row) => {
+        const text = searchText(row).toLowerCase();
+        return terms.every((term) => text.includes(term));
+      })
+    : rows;
+  const count = query ? matches.length + "/" + rows.length : rows.length;
+  return { showSearch, query, matches, count };
+}
+
 export default class Ports extends View {
   init(_props, cx) {
     this.data = { machines: [], rows: [] };
@@ -87,8 +101,10 @@ export default class Ports extends View {
     this.editDescription.on("submit", (_e, cx) => this.saveDescription(cx));
     for (const input of [this.remote, this.local, this.description])
       input.on("submit", (_e, cx) => this.create(cx));
+    this.forwardSearch = InputState.new({ placeholder: "Search forwards" });
     this.listenerSearch = InputState.new({ placeholder: "Search listeners" });
-    this.listenerSearch.on("change", (_e, cx) => cx.notify());
+    for (const search of [this.forwardSearch, this.listenerSearch])
+      search.on("change", (_e, cx) => cx.notify());
     this.listeners = [];
     if (!checking()) cx.timer.every(5000, (cx) => this.refresh(cx));
   }
@@ -301,17 +317,23 @@ export default class Ports extends View {
         forwardedPorts.has(row.port)
       ),
     );
-    const query = this.listenerSearch.value().trim().toLowerCase();
-    const terms = query ? query.split(/\s+/) : [];
-    const filtered = query
-      ? listeners.filter((row) => {
-          const details = (
-            "http://" + row.host + ":" + row.port + "/ " + row.command + " PID " + row.pid
-          ).toLowerCase();
-          return terms.every((term) => details.includes(term));
-        })
-      : listeners;
-    const listenerCount = query ? filtered.length + "/" + listeners.length : listeners.length;
+    const forwards = filterList(rows, this.forwardSearch, (row) =>
+      [row.description, "http://127.0.0.1:" + row.local + "/", row.name + ":" + row.remote, row.state].join(" "),
+    );
+    const listening = filterList(listeners, this.listenerSearch, (row) =>
+      "http://" + row.host + ":" + row.port + "/ " + row.command + " PID " + row.pid,
+    );
+    const searchField = (id, state, query) =>
+      h_flex()
+        .gap(6)
+        .items_center()
+        .child(input(state))
+        .when(!!query, (el) =>
+          el.child(button("clear-" + id + "-search", "Clear", (cx) => {
+            state.set_value("");
+            cx.notify();
+          })),
+        );
     return v_flex()
       .size_full()
       .bg(t.chrome)
@@ -410,13 +432,18 @@ export default class Ports extends View {
           .overflow_y_scrollbar()
           .gap(12)
           .child(
-            section("forwards", "Active forwards", rows.length, (body) =>
+            section("forwards", "Active forwards", forwards.count, (body) =>
               body
-                .when(!rows.length, (el) =>
-                  el.child(div().text_color(t.muted).child("No active forwards")),
+                .when(forwards.showSearch, (el) =>
+                  el.child(searchField("forward", this.forwardSearch, forwards.query)),
+                )
+                .when(!forwards.matches.length, (el) =>
+                  el.child(div().text_color(t.muted).child(
+                    rows.length ? "No matching forwards" : "No active forwards",
+                  )),
                 )
                 .children(
-                  rows.map((row) => {
+                  forwards.matches.map((row) => {
                     const url = "http://127.0.0.1:" + row.local;
                     const editing =
                       this.editing?.local === row.local &&
@@ -511,19 +538,12 @@ export default class Ports extends View {
             ),
           )
           .child(
-            section("listeners", "Listening on " + (this.name || "this Mac"), listenerCount, (body) =>
+            section("listeners", "Listening on " + (this.name || "this Mac"), listening.count, (body) =>
               body
-                .child(
-                  h_flex().gap(6).items_center()
-                    .child(input(this.listenerSearch))
-                    .when(!!query, (el) =>
-                      el.child(button("clear-listener-search", "Clear", (cx) => {
-                        this.listenerSearch.set_value("");
-                        cx.notify();
-                      })),
-                    ),
+                .when(listening.showSearch, (el) =>
+                  el.child(searchField("listener", this.listenerSearch, listening.query)),
                 )
-                .when(!filtered.length, (el) =>
+                .when(!listening.matches.length, (el) =>
                   el.child(
                     div().text_color(t.muted).child(
                       listeners.length
@@ -533,7 +553,7 @@ export default class Ports extends View {
                   ),
                 )
                 .children(
-                  filtered.map((row) => {
+                  listening.matches.map((row) => {
                     const endpoint = (this.name ? row.address : row.host) + ":" + row.port;
                     const url = "http://" + endpoint;
                     return v_flex()

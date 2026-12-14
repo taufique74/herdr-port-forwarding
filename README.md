@@ -15,4 +15,4 @@ In Herdr, use **Duplicate layout** to make a personal layout, then follow the in
 
 ## Source
 
-Source: `ports/` in [taufique74/herdr-mods](https://github.com/taufique74/herdr-mods) at revision `2fb04cec6bae1219bcbdbe7a09bf20c1900a7360`. Apply changes to the shared source and this standalone repository in the same task.
+Source: `ports/` in [taufique74/herdr-mods](https://github.com/taufique74/herdr-mods) at revision `647bff6b4ae497f7a1cae91a595ff04f8da4a680`. Apply changes to the shared source and this standalone repository in the same task.

@@ -10,7 +10,7 @@ The panel shows a machine picker, inputs for the remote and Mac ports, an option
 
 The machine picker controls the listener list. **This Mac** shows local TCP listeners. Selecting a remote machine lists its TCP listeners through Herdr Core using `ss` or `lsof`. The list refreshes every five seconds and shows process names and PIDs when available. **Use port** fills the forwarding form from a remote listener. Click **Forward** to create the tunnel. **Active forwards** shows tunnels across all machines.
 
-Click either list header to collapse or expand its list. Herdr remembers each setting. Search listeners by port, address, process name or PID.
+Click either list header to collapse or expand its list. Herdr remembers each setting. Each section shows search when it has four or more entries. Search forwards by label, machine, address or port, and listeners by port, address, process name or PID.
 
 ## How it behaves
 
