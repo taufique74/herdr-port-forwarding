@@ -1,0 +1,444 @@
+#!/usr/bin/env node
+"use strict";
+const fs = require("node:fs");
+const net = require("node:net");
+const path = require("node:path");
+const { homedir } = require("node:os");
+const { execFile, spawn } = require("node:child_process");
+const run = require("node:util").promisify(execFile);
+const dir = path.join(homedir(), ".local/state/herdr-ports");
+const socket = path.join(dir, "control.sock");
+const policy = path.join(dir, "agents.json");
+const usage =
+  "herdr-ports list [--json] | start MACHINE REMOTE [LOCAL] [--description TEXT] | describe LOCAL TEXT | stop LOCAL | allow MACHINE | deny MACHINE | instruct MACHINE";
+const fail = (msg) => {
+  throw new Error(msg);
+};
+function port(value, min = 1) {
+  if (!/^[1-9]\d{0,4}$/.test(String(value)) || +value < min || +value > 65535)
+    fail("Expected a port from " + min + " to 65535");
+  return +value;
+}
+function description(value = "") {
+  if (typeof value !== "string") fail("Expected a service description");
+  const text = value.trim();
+  if (text.length > 60 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value))
+    fail("Use a single-line service description of up to 60 characters");
+  return text;
+}
+function sshArgs(target, remote, local, control) {
+  if (
+    typeof target !== "string" ||
+    !/^(?:[\w.-]+@)?[a-zA-Z0-9_][\w.:-]*$/.test(target) ||
+    target.startsWith("-")
+  )
+    fail("Unsupported SSH target");
+  return [
+    "-NTM",
+    "-S",
+    control,
+    "-o",
+    "ControlPersist=no",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=yes",
+    "-o",
+    "ExitOnForwardFailure=yes",
+    "-o",
+    "ConnectTimeout=8",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=2",
+    "-L",
+    "127.0.0.1:" + port(local, 1024) + ":localhost:" + port(remote),
+    "--",
+    target,
+  ];
+}
+async function hc(...args) {
+  return JSON.parse(
+    (
+      await run("hc", [...args, "--json"], {
+        timeout: 6000,
+        maxBuffer: 8388608,
+      })
+    ).stdout,
+  );
+}
+function identity(m) {
+  return JSON.stringify([m.id, m.target]);
+}
+function request(address, labels) {
+  const match = /^([\w.-]+)\/(t[a-z0-9]+)$/.exec(address);
+  if (!match || labels?.ports !== "request") fail("Invalid request");
+  const parts = (labels.forward || "").split(":");
+  if (parts.length > 2) fail("Expected REMOTE[:LOCAL] or stop:LOCAL");
+  if (parts[0] === "stop") return ["stop", match[1], port(parts[1], 1024)];
+  const args = [
+    "start",
+    match[1],
+    port(parts[0]),
+    port(parts[1] ?? parts[0], 1024),
+  ];
+  if (labels["port-description"] !== undefined)
+    args.push(labels["port-description"]);
+  return args;
+}
+class Manager {
+  constructor(allowed = [], save = () => {}) {
+    this.allowed = new Set(allowed);
+    this.save = save;
+    this.active = new Map();
+  }
+  async handle([op, name, a, b, label, ...extra], machines, agent = false) {
+    const m = machines.find(
+      (x) => x.name === name && !x.via && x.target && x.id,
+    );
+    if (op === "list" && !agent)
+      return {
+        machines: machines
+          .filter((x) => !x.via && x.target && x.id)
+          .map((x) => ({
+            name: x.name,
+            state: x.state,
+            allowed: this.allowed.has(identity(x)),
+          })),
+        rows: [...this.active.values()].map((x) => x.row),
+      };
+    if (agent && (!m || !this.allowed.has(identity(m))))
+      fail("Agent requests disabled");
+    if (op === "describe" && !agent) {
+      const entry = this.active.get(port(name, 1024));
+      if (!entry) fail("No matching forward");
+      entry.row.description = description(a);
+      return "Updated " + entry.row.local;
+    }
+    if (op === "stop") {
+      const entry = this.active.get(port(agent ? a : name, 1024));
+      if (
+        !entry ||
+        (agent && (!entry.row.agent || entry.owner !== identity(m)))
+      )
+        fail("No matching forward");
+      if (entry.child) entry.child.kill();
+      this.active.delete(entry.row.local);
+      return "Stopped " + entry.row.local;
+    }
+    if (!m) fail("Choose an SSH machine in hc machine ls");
+    if (!agent && ["allow", "deny"].includes(op)) {
+      const next = new Set(this.allowed);
+      if (op === "allow") next.add(identity(m));
+      else next.delete(identity(m));
+      this.save([...next]);
+      this.allowed = next;
+      return (
+        name + " agent requests " + (op === "allow" ? "enabled" : "disabled")
+      );
+    }
+    if (op !== "start" || extra.length) fail(usage);
+    const remote = port(a),
+      local = port(b ?? a, 1024),
+      service = description(label);
+    const old = this.active.get(local);
+    if (old) {
+      if (old.owner === identity(m) && old.row.remote === remote)
+        return old.ready;
+      fail("Local port in use. Choose a different Mac port.");
+    }
+    if (m.state !== "connected") fail(name + " is " + m.state);
+    if (
+      agent &&
+      [...this.active.values()].filter(
+        (e) => e.owner === identity(m) && e.row.agent,
+      ).length >= 10
+    )
+      fail("Agent limit reached");
+    const entry = {
+      owner: identity(m),
+      row: {
+        name, local, remote, agent, description: service, state: "Connecting",
+      },
+    };
+    this.active.set(local, entry);
+    entry.ready = this.launch(entry, m.target).catch((e) => {
+      if (this.active.get(local) === entry) this.active.delete(local);
+      throw e;
+    });
+    return entry.ready;
+  }
+  async launch(entry, target) {
+    const { local } = entry.row;
+    const control = path.join(
+      dir,
+      "ssh-" + process.pid + "-" + local + "-" + Date.now().toString(36),
+    );
+    const args = sshArgs(target, entry.row.remote, local, control);
+    return new Promise((resolve, reject) => {
+      const child = (entry.child = spawn("ssh", args, {
+        stdio: ["ignore", "ignore", "pipe"],
+      }));
+      let error = "";
+      child.stderr.on("data", (d) => {
+        error = (error + d).slice(-500);
+      });
+      const timeout = setTimeout(() => {
+        error = "SSH timed out";
+        child.kill();
+      }, 15000);
+      const check = setInterval(() => {
+        if (
+          fs.existsSync(control) &&
+          !child.killed &&
+          child.exitCode === null
+        ) {
+          clearInterval(check);
+          clearTimeout(timeout);
+          entry.row.state = "Listening";
+          resolve("http://127.0.0.1:" + local);
+        }
+      }, 100);
+      child.on("error", (e) => {
+        error = e.message;
+      });
+      child.once("close", () => {
+        clearInterval(check);
+        clearTimeout(timeout);
+        if (this.active.get(local) === entry) this.active.delete(local);
+        reject(new Error(error.trim() || "SSH closed"));
+      });
+    });
+  }
+}
+
+const queue = path.join(dir, "pending.json");
+const guide = path.join(homedir(), ".config/herdr-app/mods/ports/instruct.sh");
+const pending = new Set(
+  fs.existsSync(queue) ? JSON.parse(fs.readFileSync(queue)) : [],
+);
+function persist() {
+  fs.writeFileSync(queue + ".new", JSON.stringify([...pending]), {
+    mode: 0o600,
+  });
+  fs.renameSync(queue + ".new", queue);
+}
+async function instruct(machine, manager) {
+  if (
+    !machine ||
+    machine.via ||
+    !machine.id ||
+    !machine.target ||
+    !manager.allowed.has(identity(machine))
+  )
+    fail("Enable agent requests first");
+  const key = identity(machine);
+  if (machine.state !== "connected") {
+    pending.add(key);
+    persist();
+    return "Queued instructions for " + machine.name;
+  }
+  const script = fs.readFileSync(guide, "utf8");
+  const { stdout } = await run(
+    "hc",
+    ["exec", "--on", machine.name, "sh", "-c", script],
+    { timeout: 15000 },
+  );
+  pending.delete(key);
+  persist();
+  return stdout.trim() || "No changes";
+}
+async function serve() {
+  fs.mkdirSync(dir, { mode: 0o700, recursive: true });
+  fs.chmodSync(dir, 0o700);
+  const manager = new Manager(
+    fs.existsSync(policy) ? JSON.parse(fs.readFileSync(policy)) : [],
+    (values) => {
+      fs.writeFileSync(policy + ".new", JSON.stringify(values), {
+        mode: 0o600,
+      });
+      fs.renameSync(policy + ".new", policy);
+    },
+  );
+  async function deliver() {
+    try {
+      if (pending.size) {
+        const { machines } = await hc("machine", "ls");
+        for (const m of machines)
+          if (
+            pending.has(identity(m)) &&
+            m.state === "connected" &&
+            manager.allowed.has(identity(m))
+          )
+            await instruct(m, manager);
+      }
+    } catch (e) {
+      console.error(e.message);
+    }
+    setTimeout(deliver, 60000);
+  }
+  async function processRequests() {
+    if (manager.allowed.size) {
+      const { terminals } = await hc("ls", "--label", "ports=request");
+      if (!terminals.length) return;
+      const { machines } = await hc("machine", "ls");
+      for (const { address } of terminals.slice(0, 32)) {
+        if (!/^[\w.-]+\/t[a-z0-9]+$/.test(address)) continue;
+        const machine = machines.find((m) => m.name === address.split("/")[0]);
+        if (!machine || !manager.allowed.has(identity(machine))) continue;
+        const { labels } = await hc("get", address);
+        if (labels?.ports !== "request") continue;
+        await hc(
+          "label",
+          address,
+          "ports=",
+          "forward=",
+          "port-description=",
+          "port-result=pending",
+        );
+        let result;
+        try {
+          result = await manager.handle(
+            request(address, labels),
+            machines,
+            true,
+          );
+        } catch (e) {
+          result = /address already in use|local port in use/i.test(e.message)
+            ? "port-in-use"
+            : "failed";
+        }
+        await hc(
+          "label",
+          address,
+          "port-result=" + result.replaceAll(" ", "-"),
+        );
+      }
+    }
+  }
+  async function watch() {
+    try {
+      await processRequests();
+    } catch (e) {
+      console.error(e.message);
+    }
+    setTimeout(watch, 3000);
+  }
+  fs.rmSync(socket, { force: true });
+  const server = net.createServer((client) => {
+    client.on("error", () => {});
+    client.setTimeout(25000, () => client.destroy());
+    let data = "";
+    client.on("data", async (chunk) => {
+      data += chunk;
+      if (data.length > 1024) return client.destroy();
+      if (!data.includes("\n")) return;
+      client.pause();
+      try {
+        const args = JSON.parse(data);
+        const machines =
+          ["stop", "describe"].includes(args[0])
+            ? []
+            : (await hc("machine", "ls")).machines;
+        const machine = machines.find((m) => m.name === args[1]);
+        const value =
+          args[0] === "instruct"
+            ? await instruct(machine, manager)
+            : await manager.handle(args, machines);
+        if (args[0] === "deny" && machine && pending.delete(identity(machine)))
+          persist();
+        client.end(JSON.stringify({ value }));
+      } catch (e) {
+        client.end(JSON.stringify({ error: e.message }));
+      }
+    });
+  });
+  server.listen(socket, () => {
+    watch();
+    deliver();
+  });
+  process.on("SIGTERM", () => {
+    for (const entry of manager.active.values()) entry.child.kill();
+    process.exit(0);
+  });
+}
+function cli(args) {
+  const flag = args[0] === "start" ? args.indexOf("--description", 3) : -1;
+  const lastIsDescription =
+    (args[0] === "describe" && args.length === 3) ||
+    (flag !== -1 && flag + 2 === args.length);
+  const json = args.at(-1) === "--json" && !lastIsDescription;
+  const command = json ? args.slice(0, -1) : [...args];
+  if (!command.length) command.push("list");
+  if (flag !== -1) {
+    if (![3, 4].includes(flag) || flag + 2 !== command.length) fail(usage);
+    const label = description(command[flag + 1]);
+    command.splice(flag);
+    if (flag === 3) command.push(command[2]);
+    command.push(label);
+  } else if (command[0] === "start" && command.length > 4) fail(usage);
+  if (command[0] === "describe" && command.length === 3)
+    command[2] = description(command[2]);
+  if (
+    !["list", "start", "describe", "stop", "allow", "deny", "instruct"].includes(
+      command[0],
+    ) ||
+    !{
+      list: [1],
+      start: [3, 4, 5],
+      describe: [3],
+      stop: [2],
+      allow: [2],
+      deny: [2],
+      instruct: [2],
+    }[command[0]]?.includes(command.length)
+  )
+    fail(usage);
+  const client = net.connect(socket, () =>
+    client.write(JSON.stringify(command) + "\n"),
+  );
+  let data = "";
+  client.on("data", (d) => {
+    data += d;
+  });
+  client.on("error", () => {
+    console.error("Herdr Ports is unavailable. Check the Mac LaunchAgent.");
+    process.exitCode = 1;
+  });
+  client.on("end", () => {
+    const { value, error } = JSON.parse(data || '{"error":"No response"}');
+    if (error) {
+      console.error(error);
+      process.exitCode = 1;
+    } else if (json) console.log(JSON.stringify(value));
+    else if (typeof value === "string") console.log(value);
+    else
+      console.log(
+        value.rows
+          .map(
+            (r) =>
+              r.state +
+              "  http://127.0.0.1:" +
+              r.local +
+              " → " +
+              r.name +
+              ":" +
+              r.remote +
+              (r.description ? "  " + r.description : ""),
+          )
+          .join("\n") || "No forwards",
+      );
+  });
+}
+if (require.main === module) {
+  if (process.argv[2] === "--serve" && process.env.HERDR_PORTS_SERVICE === "1")
+    serve();
+  else
+    try {
+      cli(process.argv.slice(2));
+    } catch (e) {
+      console.error(e.message);
+      process.exitCode = 1;
+    }
+}
+module.exports = { Manager, request, sshArgs };
